@@ -1,38 +1,37 @@
-// Rubik's Cube solver entry for rubiks-cube-solver-01-run-20261206.
+// Entry point for rubiks-cube-solver-01-run-20261206: reads every instance
+// of a set in one run and writes its answer.
 //
-// One run answers all 10 instances of a set: it reads /input/<id>/cube.txt and
-// writes /output/<id>/solution.txt for each. The search is a Kociemba
-// two-phase solver (see twophase.mjs) run under each of the three opposite-face
-// axes in turn (see orient.mjs), keeping the shortest solution found. Each
-// search runs to a fixed, deterministic node budget, so the two executions the
-// grader runs always write the same bytes. It never reads the wall clock, the
-// environment, or anything outside /input and its own files.
+//   node main.ts            (reads /input, writes /output, as the grader runs it)
+//   MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
 //
-// Local run on the practice set:
-//   MAKEFUN_INPUT_DIR=<kit>/practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
+// Each cube is solved under all three axes (orient.mjs) with the same node
+// budget per axis, and the shortest solution wins. The budget is counted in
+// search nodes, never in wall-clock time, so two executions write identical
+// bytes. Local run on the practice set:
+//   MAKEFUN_INPUT_DIR=$KIT/practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cube, moveName } from './cube.mjs';
 import { initTables, solve } from './twophase.mjs';
-import { solveMultiOrientation } from './orient.mjs';
+import { solveOriented } from './orient.mjs';
 
-// Search nodes spent per cube per orientation. Tuned so the whole set runs in
-// roughly a third of the 60 s wall budget on one CPU, with room for a harder
-// scored set and a slower sandbox.
-const NODES_PER_ORIENTATION = 10000000;
+// Search nodes spent per cube per axis. Ten cubes, three axes, one 60 s
+// wall for the whole set: this keeps the set well inside the budget on a
+// 1-CPU sandbox while leaving room for a harder final set.
+const NODES_PER_AXIS = 10000000;
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
 initTables();
 for (const id of readdirSync(I).sort()) {
-  const cube = Cube.fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
+  const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
+  const cube = Cube.fromFacelets(facelets);
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  let moves = solveMultiOrientation(cube, (c, budget) => solve(c, { maxLength: 22, nodes: budget }), NODES_PER_ORIENTATION);
+  let { moves } = solveOriented(facelets, NODES_PER_AXIS);
   if (moves === null) {
-    // Fallback: a plain first-solution search with a much larger budget, so an
-    // instance is never left unanswered for want of nodes.
-    ({ moves } = solve(cube, { maxLength: 24, nodes: NODES_PER_ORIENTATION * 10 }));
+    // Safety net: a plain first-solution search on the one axis, still
+    // deterministic (node-counted), so no cube is ever left unanswered.
+    ({ moves } = solve(cube, { maxLength: 22, first: true, nodes: 20000000 }));
   }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');

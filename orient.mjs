@@ -1,101 +1,130 @@
-// Whole-cube rotations, written for this entry from the facelet geometry the
-// competition documents (faces U, R, F, D, L, B; each face's picture seen from
-// outside with U up, F at the bottom of U's picture and at the top of D's).
+// Solving under three axes, for rubiks-cube-solver-01-run-20261206.
 //
-// A rotation is a 3x3 signed permutation matrix (determinant +1) applied to
-// the 3D position and normal of every facelet. Rotating the cube changes
-// which pair of opposite faces plays the role of U/D in the two-phase
-// search, so the same cube searched under different rotations explores
-// different phase-1 subgroups and finds different (often shorter) solutions.
-// A move found on the rotated cube maps back to the original cube by sending
-// its face through the inverse face map; the power is unchanged, because a
-// rotation preserves clockwise vs counter-clockwise.
+// The two-phase search orients the cube against one axis (U/D): its phase
+// 1 subgroup is <U, D, R2, F2, L2, B2>, so the solutions it finds depend on
+// which pair of opposite faces is up. The same search run under each of the
+// three opposite-face axes in turn (U/D, R/L, F/B as the up axis) finds
+// different solutions, and the shortest of the three wins.
+//
+// A whole-cube rotation is built from the facelet geometry, not from a
+// table: each facelet sits at a 3D position (its face's normal, plus its row
+// and column offsets as the face is seen from outside), a rotation moves
+// that position, and the facelet lands on whichever face's picture holds
+// the moved position. The stickers it carries are renamed by the face they
+// now sit on, so the rotated string stays a valid cube.txt. Moves found on
+// a rotated cube are mapped back through the inverse face map — a turn of
+// the face now sitting where a face was is a turn of that face, same power,
+// since a rotation preserves handedness — and every mapped solution is
+// checked against the original cube before it is kept.
 
-import { Cube, FACES } from './cube.mjs';
+import { Cube, FACES, moveName } from './cube.mjs';
+import { solve } from './twophase.mjs';
 
-// 3D position of a facelet: face f (0..5 = U, R, F, D, L, B), row r, col c.
-const faceletPos = (f, r, c) => {
-  switch (f) {
-    case 0: return [c - 1, 1, r - 1]; // U: rows B->F, cols L->R
-    case 1: return [1, 1 - r, 1 - c]; // R: rows U->D, cols F->B
-    case 2: return [c - 1, 1 - r, 1]; // F: rows U->D, cols L->R
-    case 3: return [c - 1, -1, 1 - r]; // D: rows F->B, cols L->R
-    case 4: return [-1, 1 - r, c - 1]; // L: rows U->D, cols B->F
-    case 5: return [1 - c, 1 - r, -1]; // B: rows U->D, cols R->L
-    default: throw new Error('bad face');
-  }
-};
-const FACE_NORMAL = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
-const key = (p) => p.join(',');
-
-/** Builds a rotation from a matrix (a function [x, y, z] => [x, y, z]). */
-export function makeRotation(mat) {
-  const slotOf = new Map();
-  for (let f = 0; f < 6; f++) {
-    for (let r = 0; r < 3; r++) {
-      for (let c = 0; c < 3; c++) {
-        slotOf.set(key(faceletPos(f, r, c)) + '|' + key(FACE_NORMAL[f]), f * 9 + r * 3 + c);
-      }
-    }
-  }
-  // perm[s] = the slot the facelet at slot s moves to.
-  const perm = new Array(54);
-  for (let f = 0; f < 6; f++) {
-    for (let r = 0; r < 3; r++) {
-      for (let c = 0; c < 3; c++) {
-        const s = f * 9 + r * 3 + c;
-        const to = slotOf.get(key(mat(faceletPos(f, r, c))) + '|' + key(mat(FACE_NORMAL[f])));
-        if (to === undefined) throw new Error('rotation maps a facelet nowhere');
-        perm[s] = to;
-      }
-    }
-  }
-  // faceMap[f] = the face the old face f becomes; invFaceMap is its inverse.
-  const faceMap = new Array(6);
-  for (let f = 0; f < 6; f++) {
-    const n = mat(FACE_NORMAL[f]);
-    faceMap[f] = FACE_NORMAL.findIndex((m) => m[0] === n[0] && m[1] === n[1] && m[2] === n[2]);
-  }
-  const invFaceMap = new Array(6);
-  for (let f = 0; f < 6; f++) invFaceMap[faceMap[f]] = f;
-  return {
-    /** The facelet string of the same cube with its faces relabelled by this
-     * rotation: the facelet at a slot moves to the slot the rotation sends it
-     * to, and its colour letter is relabelled with the face (so the centre
-     * slots still name their own faces, as the format requires). */
-    rotateFacelets(s) {
-      const out = new Array(54);
-      for (let i = 0; i < 54; i++) out[perm[i]] = FACES[faceMap[FACES.indexOf(s[i])]];
-      return out.join('');
-    },
-    /** A move number of the rotated cube as a move number of the original. */
-    unmapMove(m) {
-      return invFaceMap[(m / 3) | 0] * 3 + (m % 3);
-    },
-  };
-}
-
-// The three rotations whose U/D axes are the three opposite-face pairs:
-// identity (U/D), a quarter turn about Z (R/L becomes U/D), a quarter turn
-// about X (F/B becomes U/D).
-export const ORIENTATIONS = [
-  makeRotation(([x, y, z]) => [x, y, z]),
-  makeRotation(([x, y, z]) => [-y, x, z]),
-  makeRotation(([x, y, z]) => [x, -z, y]),
+// Faces in FACES order, with their outward normal and the 3D directions of
+// increasing row and column in the face's picture (the header of cube.mjs):
+// rows run B to F on U, F to B on D, U to D elsewhere; columns run L to R
+// on U, F and D, F to B on R, B to F on L, R to L on B.
+const NORMAL = [
+  [0, 1, 0], [1, 0, 0], [0, 0, 1],
+  [0, -1, 0], [-1, 0, 0], [0, 0, -1],
+];
+const ROW_DIR = [
+  [0, 0, 1], [0, -1, 0], [0, -1, 0],
+  [0, 0, -1], [0, -1, 0], [0, -1, 0],
+];
+const COL_DIR = [
+  [1, 0, 0], [0, 0, -1], [1, 0, 0],
+  [1, 0, 0], [0, 0, 1], [-1, 0, 0],
 ];
 
-/** Solves `cube` under each orientation and returns the shortest solution. */
-export function solveMultiOrientation(cube, solveOne, budgetPerOrientation) {
-  let best = null;
-  for (const rot of ORIENTATIONS) {
-    const rotated = Cube.fromFacelets(rot.rotateFacelets(cube.toFacelets()));
-    if (rotated === null) throw new Error('rotated cube is not a cube');
-    const { moves } = solveOne(rotated, budgetPerOrientation);
-    if (moves !== null && (best === null || moves.length < best.length)) {
-      best = moves.map((m) => rot.unmapMove(m));
-      if (best.length <= 14) break; // already full points on every instance
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const same = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+const add = (a, b, s = 1) => [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]];
+
+// The three rotations, as maps on [x, y, z]: the identity (U/D up), R up
+// (+90 degrees about the F axis: R goes to U, U to L, F stays F), and F up
+// (-90 degrees about the R axis: F goes to U, U to B, R stays R).
+const ROTATIONS = [
+  { name: 'U/D', map: ([x, y, z]) => [x, y, z] },
+  { name: 'R/L', map: ([x, y, z]) => [-y, x, z] },
+  { name: 'F/B', map: ([x, y, z]) => [x, z, -y] },
+];
+
+/**
+ * For a rotation, the facelet permutation, the move face map, and the colour
+ * relabelling. perm[i] is where the facelet at index i moves to; oldFace[nf]
+ * is the face that now sits where face nf was, so a move of face nf on the
+ * rotated cube is a move of face oldFace[nf] on the original, same power;
+ * relabel[of] is the face the old face of now answers to, so the stickers it
+ * carries are renamed by it — the centres move with the rotation, and
+ * renaming their colours by the face they now sit on keeps the string a
+ * valid cube.txt. The rotated string reads
+ * newString[perm[i]] = relabel[oldString[i]].
+ */
+function rotationMaps(rot) {
+  const perm = new Array(54);
+  const oldFace = new Array(6);
+  for (let f = 0; f < 6; f++) {
+    const n2 = rot.map(NORMAL[f]);
+    const nf = NORMAL.findIndex((n) => same(n, n2));
+    oldFace[nf] = f;
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        const p = add(add(NORMAL[f], ROW_DIR[f], r - 1), COL_DIR[f], c - 1);
+        const q = rot.map(p);
+        // The facelet's offset inside its new face, read off against that
+        // face's own row and column directions.
+        const off = [q[0] - NORMAL[nf][0], q[1] - NORMAL[nf][1], q[2] - NORMAL[nf][2]];
+        const nr = 1 + dot(off, ROW_DIR[nf]);
+        const nc = 1 + dot(off, COL_DIR[nf]);
+        if (nr < 0 || nr > 2 || nc < 0 || nc > 2) throw new Error('bad rotation');
+        perm[f * 9 + r * 3 + c] = nf * 9 + nr * 3 + nc;
+      }
     }
   }
-  return best;
+  if (new Set(perm).size !== 54 || oldFace.some((v) => v === undefined)) throw new Error('bad rotation');
+  const relabel = new Array(6);
+  for (let nf = 0; nf < 6; nf++) relabel[oldFace[nf]] = nf;
+  return { perm, oldFace, relabel };
 }
-export { FACES };
+
+const AXES = ROTATIONS.map((rot) => ({ name: rot.name, ...rotationMaps(rot) }));
+
+export { AXES, rotateFacelets, mapMove };
+
+function rotateFacelets(s, perm, relabel) {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[perm[i]] = FACES[relabel[FACES.indexOf(s[i])]];
+  return out.join('');
+}
+
+const mapMove = (oldFace, m) => oldFace[(m / 3) | 0] * 3 + (m % 3);
+
+/**
+ * The shortest solution of the cube the three axes find, each with a node
+ * budget of `nodes` per axis. {moves, nodes, axis}; moves null when no axis
+ * found one. Deterministic: node budgets only, never the clock.
+ */
+export function solveOriented(facelets, nodes) {
+  const original = Cube.fromFacelets(facelets);
+  if (original === null) return { moves: null, nodes: 0, axis: null };
+  let best = null;
+  let bestAxis = null;
+  let spent = 0;
+  for (const axis of AXES) {
+    const cube = Cube.fromFacelets(rotateFacelets(facelets, axis.perm, axis.relabel));
+    if (cube === null) continue;
+    const { moves, nodes: used } = solve(cube, { maxLength: 22, nodes });
+    spent += used;
+    if (moves === null) continue;
+    const mapped = moves.map((m) => mapMove(axis.oldFace, m));
+    if (!original.clone().apply(mapped).isSolved()) continue;
+    if (best === null || mapped.length < best.length) {
+      best = mapped;
+      bestAxis = axis.name;
+    }
+  }
+  return { moves: best, nodes: spent, axis: bestAxis };
+}
+
+export { moveName };

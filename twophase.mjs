@@ -1,19 +1,29 @@
-// Kociemba two-phase solver, written for this entry.
+// Kociemba's two-phase solver for rubiks-cube-solver-01-run-20261206.
 //
-// Phase 1 searches (iterative deepening, with pruning tables) for a sequence
-// that brings the cube into the subgroup H = <U, D, R2, F2, L2, B2>, i.e. all
-// corners and edges oriented and the middle-slice edges (FR, FL, BL, BR) in
-// the middle slice. Phase 2 then solves inside H with only H's moves.
-// The search keeps going after its first solution, looking for shorter ones,
-// until a deterministic node budget is spent, so the answer never depends on
-// the wall clock. Tables are built once at startup from the coordinates.
+// Phase 1 searches (iterative deepening, with slice/flip and slice/twist
+// pruning tables) for a sequence that brings the cube into the subgroup
+// <U, D, R2, F2, L2, B2>; phase 2 solves inside that subgroup with its own
+// pruning tables. All move and pruning tables are built from the
+// coordinates at startup, once. The search keeps looking for shorter
+// solutions until a fixed, deterministic node budget is spent — never the
+// wall clock — so two executions write identical bytes.
+//
+// The coordinates and tables are the standard ones of the two-phase
+// algorithm (as cubejs implements them): twist (corner orientation, 3^7),
+// flip (edge orientation, 2^11), FRtoBR (the four middle-slice edges:
+// position among the 12, times their order), URFtoDLF / URtoDF / URtoUL /
+// UBtoDF (positions and orders of the corner and edge groups phase 2
+// tracks), and the corner parity. A move's effect on each coordinate is a
+// table built by applying the move to the coordinate's cube and reading
+// the coordinate back; a pruning table is a breadth-first distance from
+// the solved coordinate over the moves the phase allows.
 
 import { BASIC, Cube } from './cube.mjs';
 
-// ---------------------------------------------------------------- combinatorics
+// ---------------------------------------------------------------- coordinates
 
 const Cnk = (n, k) => {
-  if (n < k || k < 0) return 0;
+  if (n < k) return 0;
   if (k > n / 2) k = n - k;
   let s = 1;
   for (let i = n, j = 1; i !== n - k; i--, j++) {
@@ -38,45 +48,46 @@ const rotateRight = (a, l, r) => {
   a[l] = t;
 };
 
-// ---------------------------------------------------------------- coordinates
-
-// A permutation coordinate: the index of a subset of cubies (values start..end)
-// among the corners (n = 8) or the edges (n = 12). The index packs a
-// combination part (which slots hold the subset) and a permutation part (the
-// order they sit in), so get/set are inverse bijections onto 0..N-1.
-function permutationCoord(corners, start, end, fromEnd = false) {
-  const k = end - start; // maxOur
-  const maxB = factorial(k + 1);
-  const n = corners ? 8 : 12;
+/**
+ * The index of the cubies start..end of the corners or the edges, as one
+ * number: a combination part (which positions hold them) times the
+ * factorial of their count, plus a permutation part (their order). With
+ * fromEnd the combination is counted from the far end, so the slice edges
+ * sitting in the slice count as combination 0. {get(cube), set(cube, index)}.
+ */
+function permutationIndex(corners, start, end, fromEnd = false) {
+  const maxOur = end - start;
+  const maxB = factorial(maxOur + 1);
+  const maxAll = corners ? 7 : 11;
   const name = corners ? 'cp' : 'ep';
-  const our = new Array(k + 1).fill(0);
+  const our = new Array(maxOur + 1).fill(0);
   return {
     set(cube, index) {
-      for (let i = 0; i <= k; i++) our[i] = i + start;
+      for (let i = 0; i <= maxOur; i++) our[i] = i + start;
       let b = index % maxB;
       let a = (index / maxB) | 0;
       const perm = cube[name];
-      for (let i = 0; i < n; i++) perm[i] = -1;
-      for (let j = 1; j <= k; j++) {
-        let t = b % (j + 1);
+      for (let i = 0; i <= maxAll; i++) perm[i] = -1;
+      for (let j = 1; j <= maxOur; j++) {
+        let k = b % (j + 1);
         b = (b / (j + 1)) | 0;
-        while (t > 0) {
+        while (k > 0) {
           rotateRight(our, 0, j);
-          t--;
+          k--;
         }
       }
-      let x = k;
+      let x = maxOur;
       if (fromEnd) {
-        for (let j = 0; j < n; j++) {
-          const c = Cnk(n - 1 - j, x + 1);
+        for (let j = 0; j <= maxAll; j++) {
+          const c = Cnk(maxAll - j, x + 1);
           if (a - c >= 0) {
-            perm[j] = our[k - x];
+            perm[j] = our[maxOur - x];
             a -= c;
             x--;
           }
         }
       } else {
-        for (let j = n - 1; j >= 0; j--) {
+        for (let j = maxAll; j >= 0; j--) {
           const c = Cnk(j, x + 1);
           if (a - c >= 0) {
             perm[j] = our[x];
@@ -89,20 +100,20 @@ function permutationCoord(corners, start, end, fromEnd = false) {
     },
     get(cube) {
       const perm = cube[name];
-      for (let i = 0; i <= k; i++) our[i] = -1;
+      for (let i = 0; i <= maxOur; i++) our[i] = -1;
       let a = 0;
       let b = 0;
       let x = 0;
       if (fromEnd) {
-        for (let j = n - 1; j >= 0; j--) {
+        for (let j = maxAll; j >= 0; j--) {
           if (start <= perm[j] && perm[j] <= end) {
-            a += Cnk(n - 1 - j, x + 1);
-            our[k - x] = perm[j];
+            a += Cnk(maxAll - j, x + 1);
+            our[maxOur - x] = perm[j];
             x++;
           }
         }
       } else {
-        for (let j = 0; j < n; j++) {
+        for (let j = 0; j <= maxAll; j++) {
           if (start <= perm[j] && perm[j] <= end) {
             a += Cnk(j, x + 1);
             our[x] = perm[j];
@@ -110,13 +121,13 @@ function permutationCoord(corners, start, end, fromEnd = false) {
           }
         }
       }
-      for (let j = k; j >= 0; j--) {
-        let t = 0;
+      for (let j = maxOur; j >= 0; j--) {
+        let k = 0;
         while (our[j] !== start + j) {
           rotateLeft(our, 0, j);
-          t++;
+          k++;
         }
-        b = (j + 1) * b + t;
+        b = (j + 1) * b + k;
       }
       return a * maxB + b;
     },
@@ -125,13 +136,13 @@ function permutationCoord(corners, start, end, fromEnd = false) {
 
 const COORD = {
   twist: {
-    set(cube, v) {
+    set(cube, twist) {
       let parity = 0;
       for (let i = 6; i >= 0; i--) {
-        const o = v % 3;
-        v = (v / 3) | 0;
-        cube.co[i] = o;
-        parity += o;
+        const ori = twist % 3;
+        twist = (twist / 3) | 0;
+        cube.co[i] = ori;
+        parity += ori;
       }
       cube.co[7] = (3 - (parity % 3)) % 3;
       return cube;
@@ -143,13 +154,13 @@ const COORD = {
     },
   },
   flip: {
-    set(cube, v) {
+    set(cube, flip) {
       let parity = 0;
       for (let i = 10; i >= 0; i--) {
-        const o = v % 2;
-        v = (v / 2) | 0;
-        cube.eo[i] = o;
-        parity += o;
+        const ori = flip % 2;
+        flip = (flip / 2) | 0;
+        cube.eo[i] = ori;
+        parity += ori;
       }
       cube.eo[11] = (2 - (parity % 2)) % 2;
       return cube;
@@ -160,11 +171,11 @@ const COORD = {
       return v;
     },
   },
-  URFtoDLF: permutationCoord(true, 0, 5),
-  URtoUL: permutationCoord(false, 0, 2),
-  UBtoDF: permutationCoord(false, 3, 5),
-  URtoDF: permutationCoord(false, 0, 5),
-  FRtoBR: permutationCoord(false, 8, 11, true),
+  URFtoDLF: permutationIndex(true, 0, 5),
+  URtoUL: permutationIndex(false, 0, 2),
+  UBtoDF: permutationIndex(false, 3, 5),
+  URtoDF: permutationIndex(false, 0, 5),
+  FRtoBR: permutationIndex(false, 8, 11, true),
 };
 
 const cornerParity = (cube) => {
@@ -186,6 +197,8 @@ const N_URtoUL = 1320;
 const N_UBtoDF = 1320;
 const N_PARITY = 2;
 
+// The corner parity after a move, from each starting parity: a quarter
+// turn is an odd permutation of the corners (a 4-cycle), a half turn even.
 const PARITY_MOVE = [
   [1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1],
   [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
@@ -196,9 +209,7 @@ const MOVES2 = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
 const IN_MOVES2 = new Uint8Array(18);
 for (const m of MOVES2) IN_MOVES2[m] = 1;
 
-// Moves allowed after a move of face `last` (no face twice in a row; opposite
-// faces only in the fixed order U before D, R before L, F before B, so each
-// sequence is generated once). `last` 6 means "no previous move".
+/** The moves allowed after a move of face f (no face twice running, opposite faces only in the order U D, R L, F B). */
 const NEXT1 = Array.from({ length: 7 }, (_, last) => {
   const out = [];
   for (let face = 0; face < 6; face++) if (last === 6 || (face !== last && face !== last - 3)) for (let p = 0; p < 3; p++) out.push(face * 3 + p);
@@ -254,6 +265,10 @@ export function initTables() {
   T.URtoDF = moveTable(false, 'URtoDF', N_URtoDF);
   T.URtoUL = moveTable(false, 'URtoUL', N_URtoUL);
   T.UBtoDF = moveTable(false, 'UBtoDF', N_UBtoDF);
+  // Merging the URtoUL and UBtoDF coordinates gives URtoDF. Inside the
+  // subgroup the six tracked edges sit in the eight U/D positions, so each
+  // of the two coordinates is below 336 there, and the table is built over
+  // that range only.
   T.merge = new Int32Array(336 * 336);
   const a = new Cube();
   const b = new Cube();
@@ -288,13 +303,13 @@ export function initTables() {
   T.sliceURFtoDLFParity = pruningTable(N_SLICE2 * N_URFtoDLF * N_PARITY, MOVES2, (i, m) => {
     const parity = i % 2;
     const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = (i / 2 / N_SLICE2) | 0;
+    const c = ((i / 2 / N_SLICE2) | 0);
     return (T.URFtoDLF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
   });
   T.sliceURtoDFParity = pruningTable(N_SLICE2 * N_URtoDF * N_PARITY, MOVES2, (i, m) => {
     const parity = i % 2;
     const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = (i / 2 / N_SLICE2) | 0;
+    const c = ((i / 2 / N_SLICE2) | 0);
     return (T.URtoDF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
   });
   T.ready = true;
@@ -303,13 +318,13 @@ export function initTables() {
 // ---------------------------------------------------------------- the search
 
 /**
- * The shortest solution of `cube` found within a deterministic node budget.
- * Phase 1 enumerates subgroup entries by increasing depth; each one is
- * finished by phase 2, trying increasing phase-2 lengths while the total stays
- * under the best length so far. Returns {moves, nodes}; moves is null when no
- * solution of at most maxLength was found in the budget.
+ * The shortest solution of `cube` the search finds: phase 1 by iterative
+ * deepening to the subgroup <U, D, R2, F2, L2, B2>, then for each phase-1
+ * solution phase 2 inside the moves left. With `first` it stops at its
+ * first solution; otherwise it goes on for shorter ones until `nodes` are
+ * spent. {moves, nodes}; moves null when none fits maxLength.
  */
-export function solve(cube, { maxLength = 22, nodes = Infinity } = {}) {
+export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
   initTables();
   const flip0 = COORD.flip.get(cube);
   const twist0 = COORD.twist.get(cube);
@@ -368,6 +383,7 @@ export function solve(cube, { maxLength = 22, nodes = Infinity } = {}) {
       if (phase2(d1, d2, urtodf, urftodlf, frtobr, parity, last)) {
         best = Array.from(path.subarray(0, d1 + d2));
         bestLen = d1 + d2;
+        if (first) stop = true;
         return;
       }
       if (stop) return;
@@ -393,8 +409,6 @@ export function solve(cube, { maxLength = 22, nodes = Infinity } = {}) {
     }
   }
 
-  // 14 moves already earns full points on every instance (par is at least 14),
-  // so there is nothing left to gain by searching further.
-  for (let d1 = 0; d1 < bestLen && !stop && bestLen > 14; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
+  for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
   return { moves: best, nodes: Math.min(spent, nodes) };
 }
